@@ -266,6 +266,46 @@ async def get_html(url: str, timeout: float = 15.0) -> tuple[str | None, str]:
     return None, err
 
 
+async def get_bytes(url: str, timeout: float = 20.0,
+                    max_bytes: int = 6 * 1024 * 1024
+                    ) -> tuple[bytes | None, str, str]:
+    """GET raw bytes from a *fixed, well-known* host (image CDNs).
+
+    Same contract as `get_html`, but binary-safe. The cap matters more here
+    than anywhere else in this file: an inlined image is base64'd into the
+    tool result and therefore into the model's context, so a runaway 40 MB
+    original must be dropped *while streaming* rather than fetched and then
+    rejected.
+
+    Returns (data, content_type, err); data is None on failure.
+    """
+    err = ""
+    for attempt in (0, 1):
+        if attempt:
+            await asyncio.sleep(1.5)
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                async with client.stream("GET", url, headers=UA) as resp:
+                    if resp.status_code != 200:
+                        err = f"HTTP {resp.status_code}"
+                        if resp.status_code < 500:
+                            return None, "", err
+                        continue
+                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip()
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            return None, "", (f"image too large "
+                                              f"(over {_fmt_bytes(max_bytes)})")
+                    return bytes(buf), ctype, ""
+        except httpx.TimeoutException:
+            err = "timeout"
+        except Exception as e:  # noqa: BLE001
+            return None, "", f"{type(e).__name__}"
+    return None, "", err
+
+
 def strip_html(text: str, limit: int = 400) -> str:
     if not text:
         return ""

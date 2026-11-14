@@ -23,6 +23,7 @@ from datetime import datetime
 import feedparser
 import httpx
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Image
 
 from . import config, feeds, fetching, hobby, net, shelf, sky
 from .feeds import err as _err
@@ -39,6 +40,36 @@ mcp = MCPServer(
                   "user picked), tonight's sky, and a few daily delights. "
                   "Public information only, no logins."),
 )
+
+# ─── inline images (opt-in) ─────────────────────────────────────
+# apod / daily_art can hand the *picture itself* to the model instead of a
+# URL. Off by default, deliberately: a URL costs a handful of tokens while an
+# image costs roughly 1.5k, and most calls only want the metadata. Anything
+# that only reads the URL sees no change at all.
+
+_MAX_INLINE_IMAGE = 6 * 1024 * 1024  # the payload gets base64'd into context
+_IMAGE_FORMATS = {"image/jpeg": "jpeg", "image/png": "png",
+                  "image/gif": "gif", "image/webp": "webp"}
+
+
+async def _inline_image(url: str) -> tuple[Image | None, str]:
+    """Fetch `url` and wrap it as an MCP `Image`. Returns (image, err)."""
+    if not url:
+        return None, "this entry has no image URL"
+    data, ctype, ierr = await net.get_bytes(url, max_bytes=_MAX_INLINE_IMAGE)
+    if data is None:
+        return None, ierr
+    fmt = _IMAGE_FORMATS.get(ctype)
+    if fmt is None:  # some CDNs send octet-stream — sniff the magic bytes
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            fmt = "png"
+        elif data[:2] == b"\xff\xd8":
+            fmt = "jpeg"
+        elif data[:4] == b"GIF8":
+            fmt = "gif"
+        else:
+            return None, f"unsupported image type ({ctype or 'unknown'})"
+    return Image(data=data, format=fmt), ""
 
 # The dynamic-render fallback drives one Chromium at a time; serialize so
 # concurrent web_read calls don't launch overlapping browsers. Low-concurrency
@@ -357,16 +388,25 @@ def _apod_explanation(html: str) -> str:
 
 
 @mcp.tool()
-async def apod(date: str = "") -> dict:
+async def apod(date: str = "", with_image: bool = False):
     """每日一天文图 (Astronomy Picture of the Day), via the Beijing
     Planetarium's official simplified-Chinese mirror of NASA APOD.
 
     Args:
         date: "YYYY-MM-DD"; empty = today. The mirror is not strictly daily —
               if that date has no picture, the note names the latest available.
+        with_image: **Default false — you get the title, the Chinese
+              explanation and the image URL. That is the cheapest option and
+              is enough most of the time.**
+              Set it to **true when you actually want to look at the picture
+              yourself** — to describe what is in the frame, to notice a
+              detail, to look at it together with the person you are talking
+              to. The picture itself then comes back with the result.
+              It costs noticeably more context than a URL, so don't leave it on.
 
     Returns:
-        {ok, title, date, explanation, url, hdurl, media_type, note}
+        with_image=false → {ok, title, date, explanation, url, hdurl, media_type, note}
+        with_image=true  → [that same JSON as text, plus the image itself]
     """
     if date:
         try:
@@ -395,7 +435,7 @@ async def apod(date: str = "") -> dict:
         return _err(f"Beijing Planetarium APOD page unreachable: {gerr2}")
 
     image = _apod_image(detail)
-    return {
+    result = {
         "ok": True,
         "title": target["title"],
         "date": target["date"],
@@ -405,6 +445,13 @@ async def apod(date: str = "") -> dict:
         "media_type": "image",
         "note": "北京天文馆 · NASA 每日一天文图简体中文版",
     }
+    if not with_image:
+        return result
+    img, ierr = await _inline_image(image)
+    if img is None:
+        result["note"] += f" ｜ 图片内联失败（{ierr}），请改用上面的网址"
+        return result
+    return [json.dumps(result, ensure_ascii=False), img]
 
 
 # ─── 6. daily_art ────────────────────────────────────────────────
@@ -430,7 +477,7 @@ def _cma_image_url(art: dict) -> str:
 
 
 @mcp.tool()
-async def daily_art(keyword: str = "") -> dict:
+async def daily_art(keyword: str = "", with_image: bool = False):
     """One artwork a day from the Cleveland Museum of Art's CC0 open-access
     collection (no API key needed).
 
@@ -438,8 +485,20 @@ async def daily_art(keyword: str = "") -> dict:
     the same day return the same artwork). With a keyword: search instead
     (English terms hit best — "monet", "cat", "moon").
 
+    Args:
+        keyword: English search term; empty = the piece of the day.
+        with_image: **Default false — you get the metadata and the image URL,
+              which is cheapest and enough most of the time.**
+              Set it to **true when you actually want to look at the painting
+              yourself** — to see the colours and composition, to describe
+              what is actually depicted, to look at it together with the
+              person you are talking to. The picture itself then comes back
+              with the result.
+              It costs noticeably more context than a URL, so don't leave it on.
+
     Returns:
-        {ok, title, artist, date, medium, image_url, page_url, note}
+        with_image=false → {ok, title, artist, date, medium, image_url, page_url, note}
+        with_image=true  → [that same JSON as text, plus the image itself]
     """
     page_size = 10
     params = list(_CMA_FILTERS) + [("limit", str(page_size))]
@@ -460,7 +519,7 @@ async def daily_art(keyword: str = "") -> dict:
     else:
         _, idx = _art_pick_index(datetime.now(config.local_tz()).date(), len(arts), 90)
         art = arts[idx % len(arts)]
-    return {
+    result = {
         "ok": True,
         "title": art.get("title", ""),
         "artist": "; ".join(c.get("description", "") for c in art.get("creators", [])
@@ -471,6 +530,13 @@ async def daily_art(keyword: str = "") -> dict:
         "page_url": art.get("url", ""),
         "note": "",
     }
+    if not with_image:
+        return result
+    img, ierr = await _inline_image(result["image_url"])
+    if img is None:
+        result["note"] = f"图片内联失败（{ierr}），请改用上面的 image_url"
+        return result
+    return [json.dumps(result, ensure_ascii=False), img]
 
 
 # ─── 7. arxiv_new ────────────────────────────────────────────────

@@ -1,6 +1,7 @@
-# engawa-mcp fork (v0.2.1)
-# Adds: Tavily news source, Beijing Planetarium APOD, and an optional
-# Bearer-token gate (ENGAWA_TOKEN) for the HTTP transport.
+# engawa-mcp fork (v0.2.2)
+# Adds: Tavily news source, Beijing Planetarium APOD, an optional
+# Bearer-token gate (ENGAWA_TOKEN) for the HTTP transport, and opt-in
+# inline images (`with_image`) for apod / daily_art.
 FROM python:3.13-slim
 
 WORKDIR /app
