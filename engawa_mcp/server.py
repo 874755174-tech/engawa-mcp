@@ -668,49 +668,66 @@ async def _poem_classical() -> dict:
 
 
 async def _poem_modern() -> dict:
-    """中国诗歌网「每日好诗」: today's (or latest) modern Chinese poem."""
-    list_url = "https://www.zgshige.cn/mrhs/"
-    html, err = await net.get_html(list_url, timeout=20.0,
-                                   headers=_POEM_PAGE_HEADERS)
-    if html is None:
-        return _err(f"zgshige unreachable: {err}")
-    soup = BeautifulSoup(html, "html.parser")
-    cap = soup.select_one(".zgsg-poettop-title")
-    if cap is None:
-        return _err("zgshige: daily poem block not found")
-    title_el = cap.find("h3")
-    author_el = cap.find("p")
-    item = cap.find_parent(class_="item") or cap.parent
-    link = ""
-    if item is not None:
-        a = item.find("a", href=True)
-        if a is not None:
-            link = urljoin(list_url, a["href"])
-    if not link:
-        return _err("zgshige: daily poem link not found")
-    page, perr = await net.get_html(link, timeout=20.0,
-                                    headers=_POEM_PAGE_HEADERS)
-    if page is None:
-        return _err(f"zgshige article unreachable: {perr}")
-    art = BeautifulSoup(page, "html.parser")
-    box = art.select_one("#content")
-    if box is None:
-        return _err("zgshige: article body not found")
-    for br in box.find_all("br"):
+    """读首诗再睡觉 (bedtimepoem.com): a daily modern poem in Chinese —
+    contemporary Chinese poets and Chinese translations of Western poets
+    (the post usually credits 作者 / 翻译 and carries a short closing note).
+    Full post text is in the feed's content:encoded, so no page fetch needed.
+    """
+    feed_url = "https://bedtimepoem.com/feed/"
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.get(feed_url, headers=_POEM_PAGE_HEADERS)
+        if resp.status_code != 200:
+            return _err(f"bedtimepoem feed returned HTTP {resp.status_code}")
+        parsed = feedparser.parse(resp.content)
+    except httpx.TimeoutException:
+        return _err("bedtimepoem timed out")
+    except Exception as e:  # noqa: BLE001
+        return _err(f"bedtimepoem failed: {type(e).__name__}")
+    if not parsed.entries:
+        return _err("bedtimepoem feed has no entries")
+    first = parsed.entries[0]
+    title = net.strip_html(first.get("title", ""), 200)
+    link = first.get("link", "")
+    published = (first.get("published", "") or "")[:10]
+
+    raw = ""
+    if first.get("content"):
+        raw = first["content"][0].get("value", "") or ""
+    if not raw:
+        raw = first.get("summary", "") or ""
+    soup = BeautifulSoup(raw, "html.parser")
+    for tag in soup.find_all(["script", "style"]):
+        tag.decompose()
+    for br in soup.find_all("br"):
         br.replace_with("\n")
-    text = box.get_text().split("DeepSeek点评")[0]
+    text = soup.get_text("\n")
     lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
     if not lines:
-        return _err("zgshige: poem text is empty")
+        return _err("bedtimepoem: entry text is empty")
+    full = "\n".join(lines)
+    if len(full) > 6000:
+        full = full[:6000].rstrip() + "\n…（完整内容见链接）"
+
+    author = ""
+    translator = ""
+    m = re.search(r"作者\s*[/／]\s*([^\n]+)", full)
+    if m:
+        author = m.group(1).strip()[:80]
+    m = re.search(r"翻译\s*[/／]\s*([^\n]+)", full)
+    if m:
+        translator = m.group(1).strip()[:80]
     return {
         "ok": True,
         "kind": "modern",
         "sentence": lines[0],
-        "title": title_el.get_text(strip=True) if title_el else "",
-        "author": author_el.get_text(strip=True) if author_el else "",
-        "full": "\n".join(lines),
+        "title": title,
+        "author": author,
+        "translator": translator,
+        "full": full,
         "link": link,
-        "source": "中国诗歌网 · 每日好诗",
+        "date": published,
+        "source": "读首诗再睡觉 · bedtimepoem.com",
         "note": "",
     }
 
@@ -772,8 +789,9 @@ async def daily_poem(kind: str = "classical") -> dict:
 
     - "classical" (default): a line of classical Chinese poetry matched to
       the season and hour, with its source poem in full — Jinrishici (今日诗词).
-    - "modern": today's poem from 中国诗歌网「每日好诗」— Chinese free verse,
-      in Chinese, usually one contemporary poet plus a short commentary.
+    - "modern": today's post from 读首诗再睡觉 (bedtimepoem.com) — a modern
+      poem in Chinese: contemporary Chinese poets and Chinese translations of
+      Western poets (with 作者 / 翻译 credits and a short note).
     - "world": today's Poem-a-Day from the Academy of American Poets
       (poets.org) — a contemporary poem in English. Read it together and
       talk about it; translate lines when the user wants Chinese.
@@ -783,7 +801,7 @@ async def daily_poem(kind: str = "classical") -> dict:
 
     Returns:
         classical: {ok, kind, sentence, title, dynasty, author, full, note}
-        modern:    {ok, kind, sentence, title, author, full, link, source, note}
+        modern:    {ok, kind, sentence, title, author, translator, full, link, date, source, note}
         world:     {ok, kind, sentence, title, author, full, link, date, source, note}
     """
     k = (kind or "classical").strip().lower()
