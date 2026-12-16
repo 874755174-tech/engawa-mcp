@@ -240,20 +240,24 @@ async def get_json(url: str, params=None, headers=None,
     return None, err
 
 
-async def get_html(url: str, timeout: float = 15.0) -> tuple[str | None, str]:
+async def get_html(url: str, timeout: float = 15.0,
+                   headers: dict | None = None) -> tuple[str | None, str]:
     """GET raw HTML/text from a *fixed, well-known* host (Beijing Planetarium, …).
 
     Like get_json but returns the response body text. These URLs are not
     caller-controlled, so redirects are followed normally. Retries once on
-    5xx/timeout, never on 4xx. Returns (text, err); text is None on failure.
+    5xx/timeout, never on 4xx. `headers` is merged over the default UA (some
+    sites reject non-browser user agents). Returns (text, err); text is None
+    on failure.
     """
     err = ""
+    req_headers = {**UA, **(headers or {})}
     for attempt in (0, 1):
         if attempt:
             await asyncio.sleep(1.5)
         try:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                resp = await client.get(url, headers=UA)
+                resp = await client.get(url, headers=req_headers)
             if resp.status_code == 200:
                 return resp.text, ""
             err = f"HTTP {resp.status_code}"

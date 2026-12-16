@@ -28,6 +28,28 @@ FEED_MAX_BYTES = 10 * 1024 * 1024
 
 BING_HOSTS = {"bing.com", "www.bing.com", "cn.bing.com"}
 
+# Cloudflare-challenged publishers: their own feed URLs answer a managed
+# challenge (HTTP 403 "Just a moment...") to datacenter IPs — which is what
+# this VPS sees. Both publishers run official FeedBurner mirrors serving the
+# same feed from FeedBurner's addresses, so rewrite those URLs transparently.
+FEED_MIRRORS = {
+    "www.atlasobscura.com/feeds/latest": "https://feeds.feedburner.com/atlasobscura",
+    "atlasobscura.com/feeds/latest": "https://feeds.feedburner.com/atlasobscura",
+    "www.amusingplanet.com/feeds/posts/default": "https://feeds.feedburner.com/amusingplanet",
+    "amusingplanet.com/feeds/posts/default": "https://feeds.feedburner.com/amusingplanet",
+}
+
+
+def mirror_url(url: str) -> str:
+    """Swap a Cloudflare-challenged feed URL for its FeedBurner mirror."""
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return url
+    host = (u.hostname or "").lower()
+    key = f"{host}{u.path.rstrip('/')}"
+    return FEED_MIRRORS.get(key, url)
+
 
 def unwrap_link(link: str) -> str:
     """Bing News feed links are click-tracking redirects
@@ -50,6 +72,7 @@ async def read_feed(feed_url: str, limit: int = 10) -> dict:
     """Fetch and parse one feed URL. Returns
     {ok, feed_title, entries: [{title, link, published, summary}], note}.
     """
+    feed_url = mirror_url(feed_url)
     guard = await net.url_public_ok(feed_url)
     if guard:
         return err(guard, feed_title="", entries=[])

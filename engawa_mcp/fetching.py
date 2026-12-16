@@ -10,6 +10,7 @@ SPA pages report why they came back thin.
 """
 from __future__ import annotations
 
+import re
 from urllib.parse import urljoin
 
 import httpx
@@ -33,6 +34,7 @@ SPA_CONTENT_THRESHOLD = 500
 MAX_LINKS = 20
 PAGE_MAX_BYTES = 20 * 1024 * 1024        # per-response cap, streamed in
 AGGREGATE_MAX_BYTES = 64 * 1024 * 1024   # per-render cap across all requests
+READER_MAX_BYTES = 8 * 1024 * 1024       # reader-proxy response cap
 
 # Production Chromium hardening — module-level so tests pin the real launch
 # configuration instead of a copy that could drift.
@@ -238,8 +240,60 @@ def extract(html: str, base_url: str) -> dict:
     return {"title": title, "content": content, "links": links}
 
 
+async def _fetch_reader(url: str) -> tuple[dict | None, str]:
+    """Last-resort reader lane: r.jina.ai fetches the page from its own IPs
+    and returns it as Markdown.
+
+    Why this exists: some sites put a Cloudflare managed challenge in front of
+    every page and answer datacenter IPs (this VPS included) with HTTP 403
+    "Just a moment..." — no User-Agent or Accept header gets past that. The
+    reader proxy resolves it and hands back the readable body, which we shape
+    like `extract()`'s output so `open_page` can use either lane.
+    """
+    try:
+        resp, err = await net.guarded_get(
+            "https://r.jina.ai/" + url, timeout=45.0,
+            headers={"Accept": "text/plain"},
+            max_bytes=READER_MAX_BYTES)
+    except httpx.TimeoutException:
+        return None, "reader timed out"
+    except Exception as e:  # noqa: BLE001
+        return None, f"reader failed: {type(e).__name__}"
+    if resp is None:
+        return None, err or "reader failed"
+    if resp.status_code != 200:
+        return None, f"reader HTTP {resp.status_code}"
+    text = resp.text
+    # Format: "Title: ...\n\nURL Source: ...\n\nMarkdown Content:\n<body>"
+    title = ""
+    body = text
+    marker = "Markdown Content:"
+    idx = text.find(marker)
+    if idx != -1:
+        head, body = text[:idx], text[idx + len(marker):]
+        m = re.search(r"^Title:\s*(.+)$", head, re.M)
+        if m:
+            title = m.group(1).strip()
+    body = body.strip()
+    if not body or len(body) < 40:
+        return None, "reader returned no readable content"
+
+    seen: set[str] = set()
+    links: list[dict] = []
+    for m in re.finditer(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)", body):
+        label, link = m.group(1).strip(), m.group(2).strip()
+        if link in seen:
+            continue
+        seen.add(link)
+        links.append({"text": label[:80], "url": link})
+        if len(links) >= MAX_LINKS:
+            break
+    return {"title": title, "content": body, "links": links}, ""
+
+
 async def open_page(url: str, offset: int = 0, length: int = 3000) -> dict:
-    """Fetch + extract one page. Static lane first, browser lane as fallback.
+    """Fetch + extract one page. Static lane first, browser lane as fallback,
+    then a reader-proxy lane for pages behind a Cloudflare managed challenge.
 
     Returns {title, content, total_length, links, note}. The URL is assumed
     to have passed the SSRF guard already (web_read does that).
@@ -258,6 +312,17 @@ async def open_page(url: str, offset: int = 0, length: int = 3000) -> dict:
         dyn_html, _dyn_err = await _fetch_dynamic(url)
         if dyn_html:
             parsed = extract(dyn_html, url)
+
+    # Still nothing useful (HTTP 403 challenge, JS-only page, thin shell):
+    # try the reader proxy from outside this network. Only replace the static
+    # result when the reader genuinely gets more text back.
+    if parsed is None or len(parsed["content"]) < SPA_CONTENT_THRESHOLD:
+        rpage, rerr = await _fetch_reader(url)
+        if rpage is not None and (parsed is None
+                                  or len(rpage["content"]) > len(parsed["content"])):
+            parsed = rpage
+        elif parsed is None and not static_err:
+            static_err = rerr or static_err
 
     if parsed is None:
         return {"title": "", "content": "", "total_length": 0, "links": [],

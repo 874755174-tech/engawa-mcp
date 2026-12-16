@@ -19,9 +19,11 @@ import os
 import re
 from datetime import date as date_cls
 from datetime import datetime
+from urllib.parse import urljoin
 
 import feedparser
 import httpx
+from bs4 import BeautifulSoup
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
 
@@ -622,15 +624,21 @@ async def _poem_token(client: httpx.AsyncClient) -> tuple[str, str]:
         return token, ""
 
 
-@mcp.tool()
-async def daily_poem() -> dict:
-    """A line of classical Chinese poetry matched to the season and hour, with
-    its source poem in full. Powered by the Jinrishici (今日诗词) API; content
-    is in Chinese — that is the point, not a bug.
+# Browser headers for the two poem-page scrapers below: zgshige.cn drops the
+# package UA outright (connection closed), poets.org serves either way —
+# both are ordinary HTML pages, not feeds.
+_POEM_PAGE_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
 
-    Returns:
-        {ok, sentence, title, dynasty, author, full, note}
-    """
+
+async def _poem_classical() -> dict:
+    """今日诗词 (jinrishici): one line of classical Chinese poetry matched to
+    the season and hour, with its source poem in full."""
     try:
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             token, terr = await _poem_token(client)
@@ -649,6 +657,7 @@ async def daily_poem() -> dict:
     origin = data.get("origin", {})
     return {
         "ok": True,
+        "kind": "classical",
         "sentence": data.get("content", ""),
         "title": origin.get("title", ""),
         "dynasty": origin.get("dynasty", ""),
@@ -656,6 +665,135 @@ async def daily_poem() -> dict:
         "full": "\n".join(origin.get("content", []) or []),
         "note": "",
     }
+
+
+async def _poem_modern() -> dict:
+    """中国诗歌网「每日好诗」: today's (or latest) modern Chinese poem."""
+    list_url = "https://www.zgshige.cn/mrhs/"
+    html, err = await net.get_html(list_url, timeout=20.0,
+                                   headers=_POEM_PAGE_HEADERS)
+    if html is None:
+        return _err(f"zgshige unreachable: {err}")
+    soup = BeautifulSoup(html, "html.parser")
+    cap = soup.select_one(".zgsg-poettop-title")
+    if cap is None:
+        return _err("zgshige: daily poem block not found")
+    title_el = cap.find("h3")
+    author_el = cap.find("p")
+    item = cap.find_parent(class_="item") or cap.parent
+    link = ""
+    if item is not None:
+        a = item.find("a", href=True)
+        if a is not None:
+            link = urljoin(list_url, a["href"])
+    if not link:
+        return _err("zgshige: daily poem link not found")
+    page, perr = await net.get_html(link, timeout=20.0,
+                                    headers=_POEM_PAGE_HEADERS)
+    if page is None:
+        return _err(f"zgshige article unreachable: {perr}")
+    art = BeautifulSoup(page, "html.parser")
+    box = art.select_one("#content")
+    if box is None:
+        return _err("zgshige: article body not found")
+    for br in box.find_all("br"):
+        br.replace_with("\n")
+    text = box.get_text().split("DeepSeek点评")[0]
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    if not lines:
+        return _err("zgshige: poem text is empty")
+    return {
+        "ok": True,
+        "kind": "modern",
+        "sentence": lines[0],
+        "title": title_el.get_text(strip=True) if title_el else "",
+        "author": author_el.get_text(strip=True) if author_el else "",
+        "full": "\n".join(lines),
+        "link": link,
+        "source": "中国诗歌网 · 每日好诗",
+        "note": "",
+    }
+
+
+async def _poem_world() -> dict:
+    """Poets.org Poem-a-Day (Academy of American Poets): an English poem,
+    new every day. Original-language text only — no translation is attached,
+    on purpose: reading it with the agent is the point."""
+    page_url = "https://poets.org/poem-a-day"
+    html, err = await net.get_html(page_url, timeout=20.0,
+                                   headers=_POEM_PAGE_HEADERS)
+    if html is None:
+        return _err(f"poets.org unreachable: {err}")
+    soup = BeautifulSoup(html, "html.parser")
+    title_el = soup.select_one(".daily-poem__poem-title a[href^='/poem/']")
+    if title_el is None:
+        return _err("poets.org: daily poem not found")
+    link = urljoin("https://poets.org", title_el["href"])
+    date_m = re.search(r"Originally published in Poem-a-Day on "
+                       r"([A-Z][a-z]+ \d{1,2}, \d{4})", html)
+    date = date_m.group(1) if date_m else ""
+
+    page, perr = await net.get_html(link, timeout=20.0,
+                                    headers=_POEM_PAGE_HEADERS)
+    if page is None:
+        return _err(f"poets.org poem unreachable: {perr}")
+    art = BeautifulSoup(page, "html.parser")
+    heading = art.find("h1")
+    title = (heading.get_text(" ", strip=True) if heading
+             else title_el.get_text(strip=True))
+    byline = art.select_one("[data-byline-author-name]")
+    author = byline.get_text(strip=True) if byline else ""
+    body = art.select_one(".field--body") or art.select_one(".poem__body")
+    if body is None:
+        return _err("poets.org: poem body not found")
+    for br in body.find_all("br"):
+        br.replace_with("\n")
+    text = body.get_text()
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    if not lines:
+        return _err("poets.org: poem text is empty")
+    return {
+        "ok": True,
+        "kind": "world",
+        "sentence": lines[0],
+        "title": title,
+        "author": author,
+        "full": "\n".join(lines),
+        "link": link,
+        "date": date,
+        "source": "Academy of American Poets · Poem-a-Day",
+        "note": "",
+    }
+
+
+@mcp.tool()
+async def daily_poem(kind: str = "classical") -> dict:
+    """One poem a day, from three shelves.
+
+    - "classical" (default): a line of classical Chinese poetry matched to
+      the season and hour, with its source poem in full — Jinrishici (今日诗词).
+    - "modern": today's poem from 中国诗歌网「每日好诗」— Chinese free verse,
+      in Chinese, usually one contemporary poet plus a short commentary.
+    - "world": today's Poem-a-Day from the Academy of American Poets
+      (poets.org) — a contemporary poem in English. Read it together and
+      talk about it; translate lines when the user wants Chinese.
+
+    Args:
+        kind: "classical" | "modern" | "world" (default "classical")
+
+    Returns:
+        classical: {ok, kind, sentence, title, dynasty, author, full, note}
+        modern:    {ok, kind, sentence, title, author, full, link, source, note}
+        world:     {ok, kind, sentence, title, author, full, link, date, source, note}
+    """
+    k = (kind or "classical").strip().lower()
+    if k == "classical":
+        return await _poem_classical()
+    if k == "modern":
+        return await _poem_modern()
+    if k == "world":
+        return await _poem_world()
+    return _err(f"unknown poem kind {kind!r} — use classical, modern or world")
 
 
 # ─── 9. on_this_day ──────────────────────────────────────────────
