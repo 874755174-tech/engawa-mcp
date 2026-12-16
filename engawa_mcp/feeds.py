@@ -39,6 +39,16 @@ FEED_MIRRORS = {
     "amusingplanet.com/feeds/posts/default": "https://feeds.feedburner.com/amusingplanet",
 }
 
+# Host → the mirror feed carrying its full post text. web_read uses this as a
+# reader lane: when the site itself answers 403, the same article's body is
+# already in its feed, so no third-party proxy is needed for recent posts.
+SITE_FEEDS = {
+    "www.atlasobscura.com": "https://feeds.feedburner.com/atlasobscura",
+    "atlasobscura.com": "https://feeds.feedburner.com/atlasobscura",
+    "www.amusingplanet.com": "https://feeds.feedburner.com/amusingplanet",
+    "amusingplanet.com": "https://feeds.feedburner.com/amusingplanet",
+}
+
 
 def mirror_url(url: str) -> str:
     """Swap a Cloudflare-challenged feed URL for its FeedBurner mirror."""

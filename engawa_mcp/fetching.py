@@ -11,15 +11,15 @@ SPA pages report why they came back thin.
 from __future__ import annotations
 
 import asyncio
-import json
 import re
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse
 
+import feedparser
 import httpx
 from bs4 import BeautifulSoup
 from readability import Document
 
-from . import net
+from . import feeds, net
 
 # A browser-ish UA for the static lane; plenty of sites serve bots a stub.
 BROWSER_HEADERS = {
@@ -242,6 +242,62 @@ def extract(html: str, base_url: str) -> dict:
     return {"title": title, "content": content, "links": links}
 
 
+def _link_key(u: str) -> str:
+    """Scheme-insensitive host+path key, for matching a page URL against a
+    feed entry's link (feeds often say http:// where the caller has https://)."""
+    try:
+        x = httpx.URL((u or "").strip())
+    except Exception:  # noqa: BLE001
+        return (u or "").strip().rstrip("/")
+    host = (x.host or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = (x.path or "/").rstrip("/")
+    return host + path
+
+
+async def _fetch_from_feed(url: str) -> tuple[dict | None, str]:
+    """Reader lane #0: the article's own full text, straight from the site's
+    mirror feed. Some publishers behind a Cloudflare managed challenge still
+    ship full post bodies in their RSS/Atom (Atlas Obscura, Amusing Planet);
+    that feed is reachable even though the site itself answers 403. Look the
+    article up by link and run the same readability extractor over its body."""
+    host = (urlparse(url).hostname or "").lower()
+    feed_url = feeds.SITE_FEEDS.get(host)
+    if not feed_url:
+        return None, "no mirror feed for this host"
+    try:
+        resp, err = await net.guarded_get(feed_url, timeout=20.0,
+                                          max_bytes=READER_MAX_BYTES)
+    except httpx.TimeoutException:
+        return None, "mirror feed timed out"
+    except Exception as e:  # noqa: BLE001
+        return None, f"mirror feed failed: {type(e).__name__}"
+    if resp is None:
+        return None, err or "mirror feed failed"
+    if resp.status_code != 200:
+        return None, f"mirror feed HTTP {resp.status_code}"
+    parsed_feed = await asyncio.to_thread(feedparser.parse, resp.content)
+    target = _link_key(url)
+    for entry in parsed_feed.entries:
+        if _link_key(entry.get("link", "")) != target:
+            continue
+        raw = ""
+        if entry.get("content"):
+            raw = entry["content"][0].get("value", "") or ""
+        if not raw:
+            raw = entry.get("summary", "") or ""
+        if not raw:
+            return None, "feed entry carries no body"
+        parsed = extract(raw, url)
+        if not parsed["content"]:
+            return None, "feed entry body is not readable"
+        if not parsed["title"]:
+            parsed["title"] = net.strip_html(entry.get("title", ""), 200)
+        return parsed, ""
+    return None, "article not in the current feed window"
+
+
 async def _fetch_allorigins(url: str) -> tuple[dict | None, str]:
     """Reader lane #1: AllOrigins' JSON endpoint returns the page HTML from
     its own IPs; we then run the same readability extractor as the static
@@ -338,14 +394,18 @@ async def _fetch_jina_reader(url: str) -> tuple[dict | None, str]:
 
 
 async def _fetch_reader(url: str) -> tuple[dict | None, str]:
-    """Reader lanes in order: AllOrigins (clean extract) → r.jina.ai."""
-    page, err = await _fetch_allorigins(url)
+    """Reader lanes in order: own mirror feed (full text, no third party) →
+    AllOrigins (clean extract) → r.jina.ai."""
+    page, err = await _fetch_from_feed(url)
+    if page is not None:
+        return page, ""
+    page, err1 = await _fetch_allorigins(url)
     if page is not None:
         return page, ""
     page2, err2 = await _fetch_jina_reader(url)
     if page2 is not None:
         return page2, ""
-    return None, err or err2 or "reader failed"
+    return None, err or err1 or err2 or "reader failed"
 
 
 async def open_page(url: str, offset: int = 0, length: int = 3000) -> dict:
