@@ -209,6 +209,8 @@ def extract(html: str, base_url: str) -> dict:
     try:
         doc = Document(html)
         title = (doc.title() or "").strip()
+        if title == "[no-title]":  # readability's placeholder for titleless HTML
+            title = ""
         article_soup = BeautifulSoup(doc.summary(), "html.parser")
         content = article_soup.get_text(separator="\n").strip()
         content = "\n".join(line.strip() for line in content.split("\n") if line.strip())
