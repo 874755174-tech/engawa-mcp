@@ -10,8 +10,10 @@ SPA pages report why they came back thin.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import re
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import httpx
 from bs4 import BeautifulSoup
@@ -240,15 +242,59 @@ def extract(html: str, base_url: str) -> dict:
     return {"title": title, "content": content, "links": links}
 
 
-async def _fetch_reader(url: str) -> tuple[dict | None, str]:
-    """Last-resort reader lane: r.jina.ai fetches the page from its own IPs
-    and returns it as Markdown.
+async def _fetch_allorigins(url: str) -> tuple[dict | None, str]:
+    """Reader lane #1: AllOrigins' JSON endpoint returns the page HTML from
+    its own IPs; we then run the same readability extractor as the static
+    lane, so the result is clean article text rather than a whole-page dump.
 
-    Why this exists: some sites put a Cloudflare managed challenge in front of
-    every page and answer datacenter IPs (this VPS included) with HTTP 403
-    "Just a moment..." — no User-Agent or Accept header gets past that. The
-    reader proxy resolves it and hands back the readable body, which we shape
-    like `extract()`'s output so `open_page` can use either lane.
+    (/raw is flakier than /get — the JSON wrapper is the one that held up.)
+    """
+    target = "https://api.allorigins.win/get?url=" + quote(url, safe="")
+    last_err = ""
+    for attempt in (0, 1):
+        if attempt:
+            await asyncio.sleep(1.0)
+        try:
+            resp, err = await net.guarded_get(
+                target, timeout=35.0, headers={"Accept": "application/json"},
+                max_bytes=READER_MAX_BYTES)
+        except httpx.TimeoutException:
+            last_err = "allorigins timed out"
+            continue
+        except Exception as e:  # noqa: BLE001
+            return None, f"allorigins failed: {type(e).__name__}"
+        if resp is None:
+            last_err = err or "allorigins failed"
+            continue
+        if resp.status_code != 200:
+            last_err = f"allorigins HTTP {resp.status_code}"
+            if resp.status_code < 500:
+                return None, last_err
+            continue
+        try:
+            data = resp.json()
+        except ValueError:
+            return None, "allorigins returned invalid JSON"
+        html = data.get("contents") if isinstance(data, dict) else None
+        if not isinstance(html, str) or len(html) < 100:
+            last_err = "allorigins returned an empty page"
+            continue
+        parsed = extract(html, url)
+        if not parsed["content"]:
+            return None, "allorigins returned no readable text"
+        return parsed, ""
+    return None, last_err or "allorigins failed"
+
+
+async def _fetch_jina_reader(url: str) -> tuple[dict | None, str]:
+    """Reader lane #2: r.jina.ai fetches the page from its own IPs and
+    returns it as Markdown.
+
+    Why the reader lanes exist: some sites put a Cloudflare managed challenge
+    in front of every page and answer datacenter IPs (this VPS included) with
+    HTTP 403 "Just a moment..." — no User-Agent or Accept header gets past
+    that. Note r.jina.ai rate-limits/abuse-blocks a *domain* after repeated
+    anonymous hits, so it is the second choice, not the only one.
     """
     try:
         resp, err = await net.guarded_get(
@@ -289,6 +335,17 @@ async def _fetch_reader(url: str) -> tuple[dict | None, str]:
         if len(links) >= MAX_LINKS:
             break
     return {"title": title, "content": body, "links": links}, ""
+
+
+async def _fetch_reader(url: str) -> tuple[dict | None, str]:
+    """Reader lanes in order: AllOrigins (clean extract) → r.jina.ai."""
+    page, err = await _fetch_allorigins(url)
+    if page is not None:
+        return page, ""
+    page2, err2 = await _fetch_jina_reader(url)
+    if page2 is not None:
+        return page2, ""
+    return None, err or err2 or "reader failed"
 
 
 async def open_page(url: str, offset: int = 0, length: int = 3000) -> dict:
