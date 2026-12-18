@@ -607,13 +607,27 @@ async def _poem_token(client: httpx.AsyncClient) -> tuple[str, str]:
                 return cached["token"], ""
         except (OSError, ValueError):
             pass
-        try:
-            resp = await client.get("https://v2.jinrishici.com/token", headers=net.UA)
-            token = resp.json().get("data", "")
-        except Exception as e:  # noqa: BLE001
-            return "", f"token fetch failed: {type(e).__name__}"
+        last = "token fetch failed"
+        for attempt in (0, 1):
+            if attempt:
+                await asyncio.sleep(0.4)
+            try:
+                resp = await client.get("https://v2.jinrishici.com/token",
+                                        headers=net.UA)
+                if resp.status_code != 200:
+                    last = f"token fetch HTTP {resp.status_code}"
+                    continue
+                token = resp.json().get("data", "")
+            except Exception as e:  # noqa: BLE001
+                last = f"token fetch failed: {type(e).__name__}"
+                continue
+            if isinstance(token, str) and token:
+                break
+            last = "token fetch failed: empty response"
+        else:
+            return "", last
         if not isinstance(token, str) or not token:
-            return "", "token fetch failed: empty response"
+            return "", last
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_suffix(".tmp")
@@ -638,23 +652,77 @@ _POEM_PAGE_HEADERS = {
 
 async def _poem_classical() -> dict:
     """今日诗词 (jinrishici): one line of classical Chinese poetry matched to
-    the season and hour, with its source poem in full."""
-    try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            token, terr = await _poem_token(client)
-            if not token:
-                return _err(f"jinrishici: {terr}")
-            resp = await client.get("https://v2.jinrishici.com/sentence",
-                                    headers={**net.UA, "X-User-Token": token})
-            body = resp.json()
-    except httpx.TimeoutException:
-        return _err("jinrishici timed out")
-    except Exception as e:  # noqa: BLE001
-        return _err(f"jinrishici failed: {type(e).__name__}")
-    if body.get("status") != "success":
-        return _err(f"jinrishici returned an error: {str(body)[:120]}")
-    data = body.get("data", {})
-    origin = data.get("origin", {})
+    the season and hour, with its source poem in full.
+
+    The API sits behind Cloudflare with several origin IPs, and some of them
+    intermittently answer HTTP 522 with an empty body (seen from the Singapore
+    VPS — a single attempt can fail at random with JSONDecodeError). So:
+    retry /sentence once, then fall back to the token-free /one.json, which
+    returns the same {data: {content, origin: {...}}} shape.
+    """
+    last = "no attempt made"
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        token, terr = await _poem_token(client)
+        if token:
+            for attempt in (0, 1):
+                if attempt:
+                    await asyncio.sleep(0.4)
+                try:
+                    resp = await client.get(
+                        "https://v2.jinrishici.com/sentence",
+                        headers={**net.UA, "X-User-Token": token})
+                    if resp.status_code != 200:
+                        last = f"HTTP {resp.status_code}"
+                        continue
+                    body = resp.json()
+                except httpx.TimeoutException:
+                    last = "timed out"
+                    continue
+                except Exception as e:  # noqa: BLE001
+                    last = type(e).__name__
+                    continue
+                if body.get("status") != "success":
+                    last = f"returned an error: {str(body)[:120]}"
+                    continue
+                out = _poem_classical_shape(body.get("data", {}))
+                if out is not None:
+                    return out
+                last = "empty poem data"
+        else:
+            last = terr or "no token"
+        # Fallback: token-free endpoint, same payload shape
+        for attempt in (0, 1):
+            if attempt:
+                await asyncio.sleep(0.4)
+            try:
+                resp = await client.get("https://v2.jinrishici.com/one.json",
+                                        headers=net.UA)
+            except Exception as e:  # noqa: BLE001
+                last = last + f"; one.json {type(e).__name__}"
+                continue
+            if resp.status_code != 200:
+                last = last + f"; one.json HTTP {resp.status_code}"
+                continue
+            try:
+                body = resp.json()
+            except Exception:  # noqa: BLE001
+                last = last + "; one.json non-JSON"
+                continue
+            if body.get("status") != "success":
+                last = last + "; one.json error"
+                continue
+            out = _poem_classical_shape(body.get("data", {}))
+            if out is not None:
+                return out
+            last = last + "; one.json empty data"
+    return _err(f"jinrishici failed: {last}")
+
+
+def _poem_classical_shape(data: dict) -> dict | None:
+    origin = data.get("origin") or {}
+    lines = origin.get("content") or []
+    if not data.get("content") or not lines:
+        return None
     return {
         "ok": True,
         "kind": "classical",
@@ -662,7 +730,7 @@ async def _poem_classical() -> dict:
         "title": origin.get("title", ""),
         "dynasty": origin.get("dynasty", ""),
         "author": origin.get("author", ""),
-        "full": "\n".join(origin.get("content", []) or []),
+        "full": "\n".join(lines),
         "note": "",
     }
 
